@@ -11,9 +11,11 @@
 //!   port <pack> [--out DIR] [--install]  check, fix, write `<name>-horizon.zip` (+ report)
 //!   port-all <folder> [--out DIR]     port every pack in a folder, one summary table
 
+mod blocks;
 mod bufsize;
 mod cloudsoff;
 mod skyblend;
+mod swizzle;
 mod tex2d;
 mod compute;
 mod files;

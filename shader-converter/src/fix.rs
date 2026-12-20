@@ -91,6 +91,16 @@ const RULES: &[Rule] = &[
         apply: declare_missing,
     },
     Rule {
+        name: "block-varyings",
+        why: "naga cannot take an interpolation qualifier on an interface block member (`out DATA { flat vec2 x; };`); each member becomes a plain varying",
+        apply: crate::blocks::flatten,
+    },
+    Rule {
+        name: "shadow-scalar-swizzle",
+        why: "a shadow sampler's `texture()` returns a float, and naga refuses a swizzle on a scalar (`texture(shadowtex0, p).x`); the swizzle is dropped",
+        apply: crate::swizzle::fix,
+    },
+    Rule {
         name: "struct-varyings",
         why: "naga cannot pass a struct between stages (`flat out FogParams fog;`); each member becomes its own varying, copied out at the end of the vertex `main` and back into the struct at the start of the fragment `main`",
         apply: struct_varyings,
@@ -1384,6 +1394,21 @@ fn missing_return(files: &Files, best: &Eval) -> Edits {
 fn int_vector_modulo(files: &Files, _: &Eval) -> Edits {
     let mut edits = Edits::new();
     for (path, text) in sources(files) {
+        // Where each name is declared, and as what, in text order: a name can be `uint` in one
+        // function and `ivec3` in another, so a use takes the nearest declaration before it.
+        let mut declared: BTreeMap<String, Vec<(usize, &str)>> = BTreeMap::new();
+        for ty in ["bool", "int", "uint", "float", "double", "vec2", "vec3", "vec4", "ivec2", "ivec3", "ivec4", "uvec2", "uvec3", "uvec4", "bvec2", "bvec3", "bvec4", "mat2", "mat3", "mat4"] {
+            for at in find_word(&text, ty) {
+                let rest = text[at + ty.len()..].trim_start();
+                let name: String = rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+                if !name.is_empty() && !rest.starts_with('(') {
+                    declared.entry(name).or_default().push((at, ty));
+                }
+            }
+        }
+        for decls in declared.values_mut() {
+            decls.sort_by_key(|(at, _)| *at);
+        }
         let mut hits = Vec::new();
         for ctor in ["ivec2", "ivec3", "ivec4", "uvec2", "uvec3", "uvec4"] {
             for at in find_word(&text, ctor) {
@@ -1401,7 +1426,9 @@ fn int_vector_modulo(files: &Files, _: &Eval) -> Edits {
                 let r0 = pct + 1 + (text[pct + 1..].len() - text[pct + 1..].trim_start().len());
                 let Some(r1) = operand_end(&text, r0) else { continue };
                 let operand = &text[r0..r1];
-                if operand.starts_with(ctor) {
+                // Already a vector (another pass or the pack itself): wrapping it again would
+                // stack casts around it.
+                if ["ivec2", "ivec3", "ivec4", "uvec2", "uvec3", "uvec4"].iter().any(|c| operand.starts_with(c)) {
                     continue;
                 }
                 hits.push((r0, r1, ctor));
@@ -1416,7 +1443,15 @@ fn int_vector_modulo(files: &Files, _: &Eval) -> Edits {
                 }
             }
             for name in names {
+                // The nearest declaration before the use must have this vector type: `value` is
+                // a `uint` in printUnsignedInt but an `ivec2` in printIvec2.
+                let nearest = |at: usize| {
+                    declared.get(&name)?.iter().rev().find(|(pos, _)| *pos < at).map(|(_, ty)| *ty)
+                };
                 for at in find_word(&text, &name) {
+                    if nearest(at) != Some(ctor) {
+                        continue;
+                    }
                     let end = at + name.len();
                     let rest = &text[end..];
                     let ws = rest.len() - rest.trim_start().len();
@@ -1514,4 +1549,27 @@ pub fn report(name: &str, before: &Eval, after: &Eval, log: &[Change]) -> String
     s += &after.describe(name);
     s += "```\n";
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn port(text: &str) -> Option<String> {
+        let mut files = Files { name: "t.zip".to_owned(), entries: BTreeMap::new(), layout_notes: Vec::new() };
+        files.set_text("shaders/lib/a.glsl", text.to_owned());
+        int_vector_modulo(&files, &Eval::default()).get("shaders/lib/a.glsl").map(|(out, _)| out.clone())
+    }
+
+    #[test]
+    fn a_name_declared_with_two_types_is_left_alone() {
+        let out = port("void f(uint value, int base) { x = value % base; }\nvoid g(ivec2 value, int n) { y = value % n; }\n").unwrap();
+        assert!(out.contains("value % base"), "the uint parameter is not an ivec2: {out}");
+        assert!(out.contains("value % ivec2(n)"), "the ivec2 parameter is wrapped: {out}");
+    }
+
+    #[test]
+    fn an_already_wrapped_operand_is_not_wrapped_again() {
+        assert!(port("void f(ivec2 v, int n) { x = v % ivec2(n); }\n").is_none());
+    }
 }
