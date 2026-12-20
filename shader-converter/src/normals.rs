@@ -11,8 +11,9 @@
 //!    matrices, `normalize`, `cross` and constructors, and in which space they end up
 //!    (model, view or world),
 //! 2. passes the view position to the fragment shader as one more varying,
-//! 3. in the fragment shader, before the pack's `main`, builds the rotation that takes the fake
-//!    frame (tangent x, normal y) to the real face's frame and applies it to those varyings.
+//! 3. in the fragment shader, before the pack's `main`, builds the rotation that takes the
+//!    frame `gl_Normal` really is (the constant one without flat section draws, the face's
+//!    with them) to the real face's frame and applies it to those varyings.
 //!
 //! Since Horizon's normal is the same constant everywhere, rotating what the pack derived from
 //! it gives what the pack would have derived from the real one. Lighting the pack does in the
@@ -615,12 +616,15 @@ fn wrap(text: &str, program: &Program, vertex: bool) -> String {
     if !out.ends_with('\n') {
         out.push('\n');
     }
-    out.push_str(&format!("\n// {NAME} (horizon-shaderport)\n#undef main\n{storage} vec3 hz_nfix_vpos;\n"));
+    out.push_str(&format!(
+        "\n// {NAME} (horizon-shaderport)\n#undef main\n{storage} vec3 hz_nfix_vpos;\n{storage} vec3 hz_nfix_gn;\n"
+    ));
     if vertex {
         out.push_str("void main() {\n    hz_pack_main();\n");
         for f in &program.fixed {
             out.push_str(&format!("    hz_nfix_in_{0} = {0};\n", f.name));
         }
+        out.push_str("    hz_nfix_gn = gl_Normal;\n");
         out.push_str("    hz_nfix_vpos = (gl_ModelViewMatrix * gl_Vertex).xyz;\n}\n");
     } else {
         out.push_str(FRAGMENT_FRAME);
@@ -641,9 +645,10 @@ fn wrap(text: &str, program: &Program, vertex: bool) -> String {
     out
 }
 
-/// The rotation from Horizon's frame (tangent x, normal y, bitangent z) to the face's, in
-/// world (`hz_nfix_rw`) and view (`hz_nfix_rv`) space. Near-axis normals are snapped (block
-/// faces), so distant faces don't shimmer.
+/// The rotation from the frame the pack's varyings were built in to the face's, in world
+/// (`hz_nfix_rw`) and view (`hz_nfix_rv`) space. That frame comes from `gl_Normal`: Horizon's
+/// constant (0,1,0) without flat section draws, the real normal with them, where the rotation
+/// is the identity. Near-axis normals are snapped (block faces), so distant faces don't shimmer.
 const FRAGMENT_FRAME: &str = "mat3 hz_nfix_rw;
 mat3 hz_nfix_rv;
 void hz_nfix_frame() {
@@ -658,6 +663,13 @@ void hz_nfix_frame() {
     hz_w = normalize(hz_w);
     vec3 hz_t = abs(hz_w.y) > 0.9 ? vec3(1.0, 0.0, 0.0) : normalize(cross(vec3(0.0, 1.0, 0.0), hz_w));
     hz_nfix_rw = mat3(hz_t, hz_w, cross(hz_t, hz_w));
+    vec3 hz_n0 = dot(hz_nfix_gn, hz_nfix_gn) > 1e-24 ? normalize(hz_nfix_gn) : vec3(0.0, 1.0, 0.0);
+    vec3 hz_n0a = abs(hz_n0);
+    float hz_n0m = max(hz_n0a.x, max(hz_n0a.y, hz_n0a.z));
+    if (hz_n0m > 0.97) hz_n0 = step(vec3(hz_n0m), hz_n0a) * sign(hz_n0);
+    hz_n0 = normalize(hz_n0);
+    vec3 hz_t0 = abs(hz_n0.y) > 0.9 ? vec3(1.0, 0.0, 0.0) : normalize(cross(vec3(0.0, 1.0, 0.0), hz_n0));
+    hz_nfix_rw = hz_nfix_rw * transpose(mat3(hz_t0, hz_n0, cross(hz_t0, hz_n0)));
     hz_nfix_rv = hz_v * hz_nfix_rw * transpose(hz_v);
 }
 ";
@@ -703,6 +715,60 @@ mod tests {
         assert_eq!(taint(photon).get("tbn"), Some(&Taint::From(Space::World)));
         let v = varyings(vsh, &["varying"]);
         assert_eq!(v.get("nm").map(String::as_str), Some("vec4"));
+    }
+
+    #[test]
+    fn flat_draws_do_not_rotate_the_normal_twice() {
+        let f = Fixed { name: "normal".into(), ty: "vec3".into(), space: Space::View };
+        let program = Program { stem: "gbuffers_water".into(), fixed: vec![f] };
+        let vsh = "#version 130
+out vec3 normal;
+void main() {
+ normal = gl_NormalMatrix * gl_Normal;
+}
+";
+        let fsh = "#version 130
+in vec3 normal;
+void main() {
+ gl_FragColor = vec4(normal, 1.0);
+}
+";
+        let v = wrap(vsh, &program, true);
+        let f = wrap(fsh, &program, false);
+        // The fragment shader learns the normal Horizon really drew with...
+        assert!(v.contains("hz_nfix_gn = gl_Normal;"));
+        // ...and rotates from that frame, so a real face normal (flat draws on) rotates by nothing.
+        assert!(f.contains("transpose(mat3(hz_t0, hz_n0, cross(hz_t0, hz_n0)))"));
+        let n = [0.0, 0.0, 1.0];
+        let r = rotate(n, n);
+        for k in 0..3 {
+            let got = r[k][0] * n[0] + r[k][1] * n[1] + r[k][2] * n[2];
+            assert!((got - n[k]).abs() < 1e-6, "a real normal is left alone: {got} != {}", n[k]);
+        }
+    }
+
+    // The frame the wrapper's GLSL builds, for the one property the text checks cannot see.
+    fn frame(n: [f32; 3]) -> [[f32; 3]; 3] {
+        let t = if n[1].abs() > 0.9 { [1.0, 0.0, 0.0] } else { cross([0.0, 1.0, 0.0], n) };
+        [t, n, cross(t, n)]
+    }
+
+    fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+        [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+    }
+
+    // F(real) * transpose(F(actual)), as hz_nfix_rw composes them.
+    fn rotate(real: [f32; 3], actual: [f32; 3]) -> [[f32; 3]; 3] {
+        let (a, b) = (frame(real), frame(actual));
+        let mut r = [[0.0f32; 3]; 3];
+        for i in 0..3 {
+            for j in 0..3 {
+                for k in 0..3 {
+                    r[i][j] += a[i][k] * b[j][k];
+                }
+            }
+        }
+        r
     }
 
     #[test]
