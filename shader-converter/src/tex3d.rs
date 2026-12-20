@@ -1,7 +1,9 @@
 //! Rule `stand-in-3d`. The game binds every pack texture as 2D and loads no custom texture files
-//! (nightly 7aa0e28), so a program that samples a `sampler3D` is refused. Each `sampler3D` becomes
-//! a `hz_tex3d` (a struct holding an id) and `texture`/`textureLod`/`texelFetch`/`textureSize`
-//! get overloads for it, so the pack's calls (and its macros around them) stay as written. What
+//! (nightly 7aa0e28), so a program that samples a `sampler3D` is refused. Each 3D sampler becomes
+//! a stand-in struct holding an id (`hz_tex3d`, `hz_itex3d` or `hz_utex3d`) and
+//! `texture`/`textureLod`/`texelFetch`/`textureSize` get overloads for it, so the pack's calls
+//! (and its macros around them) stay as written. Uniform declarations, arrays included, become
+//! constants; other uses (function parameters) get the struct type. What
 //! a lookup returns is built from the pack's own data file (`texture.<stage>.<name> = file.dat
 //! TEXTURE_3D …`):
 //!
@@ -28,6 +30,8 @@ struct Volume {
     size: [usize; 3],
     ch: usize,
     texels: Vec<f32>,
+    /// What a float texel is multiplied by to get the file's raw integer value.
+    scale: f32,
 }
 
 impl Volume {
@@ -53,7 +57,7 @@ fn entries(files: &Files) -> Vec<(String, String, String, Vec<String>)> {
         }
         let parts: Vec<&str> = key.split('.').collect();
         let (stage, name) = match parts.as_slice() {
-            ["texture", stage, name, ..] => (stage.to_string(), name.to_string()),
+            ["texture", stage, rest @ ..] => (stage.to_string(), rest.join(".")),
             ["customTexture", name] => ("*".into(), name.to_string()),
             _ => continue,
         };
@@ -97,13 +101,20 @@ fn read_volume(files: &Files, file: &str, words: &[String]) -> Option<Volume> {
         "FLOAT" => data.get(..n * 4)?.chunks(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect(),
         _ => return None,
     };
+    let scale = match words[6].as_str() {
+        "UNSIGNED_BYTE" => 255.0,
+        "BYTE" => 127.0,
+        "UNSIGNED_SHORT" => 65535.0,
+        "SHORT" => 32767.0,
+        _ => 1.0,
+    };
     let mut texels = texels;
     if words[5].starts_with("BGR") {
         for t in texels.chunks_mut(ch) {
             t.swap(0, 2);
         }
     }
-    Some(Volume { file: file.to_owned(), size: [dims[0], dims[1], dims[2]], ch, texels })
+    Some(Volume { file: file.to_owned(), size: [dims[0], dims[1], dims[2]], ch, texels, scale })
 }
 
 /// Deterministic sample positions.
@@ -401,30 +412,71 @@ pub(crate) fn stage_of(path: &str) -> &'static str {
     if stem.starts_with("final") { "composite" } else { "gbuffers" }
 }
 
-/// `uniform sampler3D a, b;` statements: (start, end after `;`, names).
-fn declarations(text: &str) -> Vec<(usize, usize, Vec<String>)> {
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Sampler {
+    Float,
+    Int,
+    Uint,
+}
+
+impl Sampler {
+    fn of(word: &str) -> Option<Self> {
+        match word {
+            "sampler3D" => Some(Self::Float),
+            "isampler3D" => Some(Self::Int),
+            "usampler3D" => Some(Self::Uint),
+            _ => None,
+        }
+    }
+
+    /// The stand-in struct a declaration of this sampler becomes.
+    fn glsl(self) -> &'static str {
+        match self {
+            Self::Float => "hz_tex3d",
+            Self::Int => "hz_itex3d",
+            Self::Uint => "hz_utex3d",
+        }
+    }
+}
+
+/// One declarator: a name and how many elements it has (tex, tex[2]).
+fn declarator(n: &str) -> Option<(String, usize)> {
+    let n = n.trim();
+    let (base, count) = match n.split_once('[') {
+        Some((base, rest)) => (base, rest.strip_suffix(']')?.parse().ok()?),
+        None => (n, 1),
+    };
+    (!base.is_empty() && base.bytes().all(is_ident_byte) && count > 0).then(|| (base.to_owned(), count))
+}
+
+/// A uniform 3D sampler declaration: (start, end after the semicolon, sampler type,
+/// declarators). The declarators are None when the statement is not one this rule understands;
+/// it is then left alone rather than half-rewritten.
+fn declarations(text: &str) -> Vec<(usize, usize, Sampler, Option<Vec<(String, usize)>>)> {
     let comments = comment_ranges(text);
+    let mut hits = Vec::new();
+    for word in ["sampler3D", "isampler3D", "usampler3D"] {
+        for at in find_word(text, word) {
+            if !in_comment(&comments, at) {
+                hits.push((at, word.len(), Sampler::of(word).unwrap()));
+            }
+        }
+    }
+    hits.sort_by_key(|h| h.0);
     let mut out = Vec::new();
-    for at in find_word(text, "sampler3D") {
-        if in_comment(&comments, at) {
-            continue;
-        }
+    for (at, len, kind) in hits {
         let line_start = text[..at].rfind('\n').map_or(0, |i| i + 1);
-        let before = text[line_start..at].trim();
-        let words: Vec<&str> = before.split_whitespace().collect();
-        if words.last() != Some(&"uniform") {
-            continue;
-        }
+        let words: Vec<&str> = text[line_start..at].split_whitespace().collect();
+        let last = words.len().saturating_sub(1);
+        let uniform = words.get(last) == Some(&"uniform")
+            || words.get(last).is_some_and(|w| ["lowp", "mediump", "highp"].contains(w))
+                && words.get(last.wrapping_sub(1)) == Some(&"uniform");
         let Some(semi) = text[at..].find(';').map(|i| at + i) else { continue };
-        let names: Vec<String> = text[at + 9..semi]
-            .split(',')
-            .map(|n| n.trim().to_owned())
-            .collect();
-        if names.iter().any(|n| n.is_empty() || !n.bytes().all(is_ident_byte)) {
-            continue;
-        }
         let indent = line_start + (text[line_start..].len() - text[line_start..].trim_start().len());
-        out.push((indent, semi + 1, names));
+        if uniform {
+            let decls = text[at + len..semi].split(',').map(declarator).collect::<Option<Vec<_>>>();
+            out.push((indent, semi + 1, kind, decls));
+        }
     }
     out
 }
@@ -433,37 +485,54 @@ const MARK: &str = "// horizon-shaderport stand-in-3d";
 
 pub fn stand_in_3d(files: &Files, _: &Eval) -> Edits {
     let srcs = sources(files);
-    let mut names = BTreeSet::new();
+    // id name -> (texture name, element, elements, sampler type)
+    let mut names: BTreeMap<String, (String, usize, usize, Sampler)> = BTreeMap::new();
     let mut edits = Edits::new();
     for (path, text) in &srcs {
         let decls = declarations(text);
         let comments = comment_ranges(text);
-        let params: Vec<usize> = find_word(text, "sampler3D")
-            .into_iter()
-            .filter(|&at| !in_comment(&comments, at) && !decls.iter().any(|(s, e, _)| (*s..*e).contains(&at)))
-            .collect();
+        let mut params: Vec<(usize, usize, Sampler)> = Vec::new();
+        for word in ["sampler3D", "isampler3D", "usampler3D"] {
+            for at in find_word(text, word) {
+                if !in_comment(&comments, at) && !decls.iter().any(|(s, e, _, _)| (*s..*e).contains(&at)) {
+                    params.push((at, at + word.len(), Sampler::of(word).unwrap()));
+                }
+            }
+        }
         if decls.is_empty() && params.is_empty() {
             continue;
         }
         let mut out = text.clone();
         let mut hits: Vec<(usize, usize, String)> = Vec::new();
-        for (s, e, ns) in &decls {
-            let repl = ns
-                .iter()
-                .map(|n| format!("const hz_tex3d {n} = hz_tex3d(hz_t3id_{n});"))
-                .collect::<Vec<_>>()
-                .join(" ");
-            names.extend(ns.iter().cloned());
-            hits.push((*s, *e, repl));
+        let mut fixed_decls = 0;
+        for (s, e, kind, ds) in &decls {
+            let Some(ds) = ds else { continue };
+            fixed_decls += 1;
+            let mut parts = Vec::new();
+            for (n, count) in ds {
+                let els: Vec<String> = (0..*count).map(|k| if *count == 1 { n.clone() } else { format!("{n}_{k}") }).collect();
+                for (k, el) in els.iter().enumerate() {
+                    names.insert(el.clone(), (n.clone(), k, *count, *kind));
+                }
+                let ty = kind.glsl();
+                let extra = if *kind == Sampler::Float { "" } else { ", true" };
+                if *count == 1 {
+                    parts.push(format!("const {ty} {n} = {ty}(hz_t3id_{n}{extra});"));
+                } else {
+                    let init: Vec<String> = els.iter().map(|el| format!("{ty}(hz_t3id_{el}{extra})")).collect();
+                    parts.push(format!("const {ty} {n}[{count}] = {ty}[{count}]({});", init.join(", ")));
+                }
+            }
+            hits.push((*s, *e, parts.join(" ")));
         }
-        for at in &params {
-            hits.push((*at, at + 9, "hz_tex3d".into()));
+        for (s, e, kind) in &params {
+            hits.push((*s, *e, kind.glsl().into()));
         }
         hits.sort_by_key(|h| h.0);
         for (s, e, r) in hits.iter().rev() {
             out.replace_range(*s..*e, r);
         }
-        edits.insert(path.clone(), (out, format!("{} declaration(s), {} parameter(s)", decls.len(), params.len())));
+        edits.insert(path.clone(), (out, format!("{fixed_decls} declaration(s), {} parameter(s)", params.len())));
     }
     if edits.is_empty() {
         return edits;
@@ -490,23 +559,41 @@ pub fn stand_in_3d(files: &Files, _: &Eval) -> Edits {
             .filter(|(s, n, _, _)| n == name && (s == stage || s == "*"))
             .find_map(|(_, _, f, _)| by_file.get(f).copied().flatten())
     };
+    // An array element reads its own data (arr.0) when the pack has it, else the whole (arr).
+    let id_for = |stage: &str, (base, k, count, _): &(String, usize, usize, Sampler)| {
+        (count > &1).then(|| lookup(stage, &format!("{base}.{k}"))).flatten().or_else(|| lookup(stage, base))
+    };
     let mut after = Files { name: files.name.clone(), entries: files.entries.clone(), layout_notes: Vec::new() };
     for (k, (t, _)) in &edits {
         after.set_text(k, t.clone());
     }
-    for stage_file in stages_using(&after, "hz_tex3d") {
+    let mut stage_files: BTreeSet<String> = BTreeSet::new();
+    for ty in ["hz_tex3d", "hz_itex3d", "hz_utex3d"] {
+        stage_files.extend(stages_using(&after, ty));
+    }
+    for stage_file in stage_files {
         let text = after.text(&stage_file).unwrap_or_default();
         if text.contains(MARK) {
             continue;
         }
         let stage = stage_of(&stage_file);
-        let ids: BTreeMap<&String, Option<usize>> = names.iter().map(|n| (n, lookup(stage, n))).collect();
+        let ids: BTreeMap<&String, Option<usize>> = names.iter().map(|(n, d)| (n, id_for(stage, d))).collect();
         let used: BTreeSet<usize> = ids.values().filter_map(|i| *i).collect();
+        let kinds: BTreeSet<Sampler> = names.values().map(|d| d.3).collect();
+        let ints = kinds.iter().any(|k| *k != Sampler::Float);
         // Guarded: a program's file and the files it includes can all get one; the first (the
         // program's own, at its top) is the one with the right stage.
-        let mut poly = format!(
-            "{MARK}: 3D textures the game cannot bind, built from the pack's data\n#ifndef HZ_TEX3D\n#define HZ_TEX3D\nstruct hz_tex3d {{ int id; }};\n"
-        );
+        let mut poly = format!("{MARK}: 3D textures the game cannot bind, built from the pack's data
+#ifndef HZ_TEX3D
+#define HZ_TEX3D
+");
+        for kind in &kinds {
+            let _ = writeln!(poly, "{}", match kind {
+                Sampler::Float => "struct hz_tex3d { int id; };",
+                Sampler::Int => "struct hz_itex3d { int id; bool i; };",
+                Sampler::Uint => "struct hz_utex3d { int id; bool u; };",
+            });
+        }
         for (n, id) in &ids {
             let _ = writeln!(poly, "const int hz_t3id_{n} = {};", id.map_or(-1, |i| i as i64));
         }
@@ -518,29 +605,72 @@ pub fn stand_in_3d(files: &Files, _: &Eval) -> Edits {
             let _ = writeln!(poly, "// {}: {}", volumes[i].0.file, volumes[i].2);
             poly.push_str(&volumes[i].1);
         }
-        poly.push_str("vec4 hz_t3(int id, vec3 p) {\n");
+        poly.push_str("vec4 hz_t3(int id, vec3 p) {
+");
         for &i in &used {
             let _ = writeln!(poly, "    if (id == {i}) return hz_t3_{i}(p);");
         }
-        poly.push_str("    return vec4(0.0, 0.0, 0.0, 1.0);\n}\nivec3 hz_t3_size(int id) {\n");
+        poly.push_str("    return vec4(0.0, 0.0, 0.0, 1.0);
+}
+ivec3 hz_t3_size(int id) {
+");
         for &i in &used {
             let _ = writeln!(poly, "    if (id == {i}) return hz_t3_size_{i};");
         }
-        poly.push_str(
-            "    return ivec3(1);\n}\n\
-             #ifndef texture\n\
-             vec4 texture(hz_tex3d t, vec3 p) { return hz_t3(t.id, p); }\n\
-             vec4 texture(hz_tex3d t, vec3 p, float bias) { return hz_t3(t.id, p); }\n\
-             #endif\n\
-             vec4 textureLod(hz_tex3d t, vec3 p, float lod) { return hz_t3(t.id, p); }\n\
-             vec4 texelFetch(hz_tex3d t, ivec3 c, int lod) { return hz_t3(t.id, (vec3(c) + 0.5) / vec3(hz_t3_size(t.id))); }\n\
-             ivec3 textureSize(hz_tex3d t, int lod) { return max(hz_t3_size(t.id) >> lod, ivec3(1)); }\n\
-             #endif\n",
-        );
+        poly.push_str("    return ivec3(1);
+}
+");
+        if ints {
+            poly.push_str("float hz_t3_scale(int id) {
+");
+            for &i in &used {
+                let _ = writeln!(poly, "    if (id == {i}) return {};", num(volumes[i].0.scale));
+            }
+            poly.push_str("    return 1.0;
+}
+                 ivec4 hz_t3i(int id, vec3 p) { return ivec4(floor(hz_t3(id, p) * hz_t3_scale(id) + 0.5)); }
+                 uvec4 hz_t3u(int id, vec3 p) { return uvec4(max(hz_t3i(id, p), ivec4(0))); }
+");
+        }
+        if kinds.contains(&Sampler::Float) {
+            poly.push_str("
+#ifndef texture
+vec4 texture(hz_tex3d t, vec3 p) { return hz_t3(t.id, p); }
+vec4 texture(hz_tex3d t, vec3 p, float bias) { return hz_t3(t.id, p); }
+#endif
+vec4 textureLod(hz_tex3d t, vec3 p, float lod) { return hz_t3(t.id, p); }
+vec4 texelFetch(hz_tex3d t, ivec3 c, int lod) { return hz_t3(t.id, (vec3(c) + 0.5) / vec3(hz_t3_size(t.id))); }
+ivec3 textureSize(hz_tex3d t, int lod) { return max(hz_t3_size(t.id) >> lod, ivec3(1)); }
+");
+        }
+        if kinds.contains(&Sampler::Int) {
+            poly.push_str("
+#ifndef texture
+ivec4 texture(hz_itex3d t, vec3 p) { return hz_t3i(t.id, p); }
+ivec4 texture(hz_itex3d t, vec3 p, float bias) { return hz_t3i(t.id, p); }
+#endif
+ivec4 textureLod(hz_itex3d t, vec3 p, float lod) { return hz_t3i(t.id, p); }
+ivec4 texelFetch(hz_itex3d t, ivec3 c, int lod) { return hz_t3i(t.id, (vec3(c) + 0.5) / vec3(hz_t3_size(t.id))); }
+ivec3 textureSize(hz_itex3d t, int lod) { return max(hz_t3_size(t.id) >> lod, ivec3(1)); }
+");
+        }
+        if kinds.contains(&Sampler::Uint) {
+            poly.push_str("
+#ifndef texture
+uvec4 texture(hz_utex3d t, vec3 p) { return hz_t3u(t.id, p); }
+uvec4 texture(hz_utex3d t, vec3 p, float bias) { return hz_t3u(t.id, p); }
+#endif
+uvec4 textureLod(hz_utex3d t, vec3 p, float lod) { return hz_t3u(t.id, p); }
+uvec4 texelFetch(hz_utex3d t, ivec3 c, int lod) { return hz_t3u(t.id, (vec3(c) + 0.5) / vec3(hz_t3_size(t.id))); }
+ivec3 textureSize(hz_utex3d t, int lod) { return max(hz_t3_size(t.id) >> lod, ivec3(1)); }
+");
+        }
+        poly.push_str("#endif
+");
         let entry = edits.entry(stage_file.clone()).or_insert_with(|| (text.clone(), String::new()));
         entry.0 = insert_decl(&entry.0, &poly);
-        let kinds: Vec<String> = used.iter().map(|&i| format!("{} as {}", volumes[i].0.file, volumes[i].2)).collect();
-        entry.1 = format!("{} stand-ins added ({})", entry.1, if kinds.is_empty() { "no data: reads 0".into() } else { kinds.join("; ") })
+        let desc: Vec<String> = used.iter().map(|&i| format!("{} as {}", volumes[i].0.file, volumes[i].2)).collect();
+        entry.1 = format!("{} stand-ins added ({})", entry.1, if desc.is_empty() { "no data: reads 0".into() } else { desc.join("; ") })
             .trim()
             .to_owned();
     }
@@ -564,4 +694,33 @@ pub fn fix(files: &mut Files, log: &mut Vec<crate::fix::Change>) {
         files: kept.into_iter().collect(),
         outcome: "3D textures the game does not provide read stand-ins built from the pack's data file (APPROXIMATE)".into(),
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_3d_declaration_keeps_its_sampler_type() {
+        for (word, ty) in [("sampler3D", "hz_tex3d"), ("isampler3D", "hz_itex3d"), ("usampler3D", "hz_utex3d")] {
+            let text = format!("uniform highp {word} tex;");
+            let decls = declarations(&text);
+            assert_eq!(decls.len(), 1);
+            let (start, end, kind, names) = &decls[0];
+            assert_eq!(kind.glsl(), ty, "{word}");
+            assert_eq!((*start, *end), (0, text.len()), "{word}");
+            assert_eq!(names.as_deref(), Some(&[("tex".to_owned(), 1usize)][..]), "{word}");
+        }
+    }
+
+    #[test]
+    fn a_3d_array_declaration_names_every_element() {
+        let decls = declarations("uniform sampler3D arr[2], one;");
+        assert_eq!(decls[0].3.as_deref(), Some(&[("arr".to_owned(), 2usize), ("one".to_owned(), 1usize)][..]));
+    }
+
+    #[test]
+    fn a_3d_parameter_is_not_a_declaration() {
+        assert!(declarations("vec4 f(sampler3D s) { return texture(s, vec3(0.0)); }").is_empty());
+    }
 }
