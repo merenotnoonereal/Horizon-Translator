@@ -76,7 +76,10 @@ final class Analyzer {
         try (ZipFile zip = new ZipFile(jar.toFile())) {
             Map<String, Object> fmj = readJson(zip, "fabric.mod.json");
             if (fmj == null) {
-                warnings.add("No fabric.mod.json: this doesn't look like a Fabric mod. Analysing its classes anyway.");
+                boolean forge = zip.getEntry("META-INF/mods.toml") != null || zip.getEntry("META-INF/neoforge.mods.toml") != null;
+                warnings.add(forge
+                        ? "No fabric.mod.json: this is a Forge or NeoForge mod. Horizon's mod API is Fabric-based, so its mixin configs, entrypoints and access wideners are not read; only its classes and assets are analysed."
+                        : "No fabric.mod.json: this doesn't look like a Fabric mod. Analysing its classes anyway.");
                 fmj = Map.of();
             }
             String id = orElse(Json.str(fmj.get("id")), stem(jar));

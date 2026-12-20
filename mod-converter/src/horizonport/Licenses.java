@@ -16,8 +16,8 @@ import java.util.zip.ZipFile;
 /**
  * Decides whether a mod's licence lets you decompile it and port it: open licences (GPL, LGPL, MPL,
  * MIT, Apache...) do, with the conditions written down; All Rights Reserved, no-derivatives and
- * unknown licences don't, unless you are the mod's author. It reads fabric.mod.json's `license` and
- * any LICENSE / COPYING file in the jar, and the strictest of them wins.
+ * unknown licences don't, unless you are the mod's author. It reads fabric.mod.json's `license` or a
+ * Forge/NeoForge mods.toml's, and any LICENSE / COPYING file in the jar, and the strictest wins.
  *
  * This is a guide, not legal advice: it reads what the jar says about itself.
  */
@@ -79,6 +79,13 @@ final class Licenses {
                 String name = v instanceof String s ? s : Json.str(Json.map(v).get("name"));
                 if (name != null) authors.add(name);
             }
+            for (String file : List.of("META-INF/mods.toml", "META-INF/neoforge.mods.toml")) {
+                ZipEntry entry = zip.getEntry(file);
+                if (entry == null) continue;
+                try (InputStream in = zip.getInputStream(entry)) {
+                    toml(new String(in.readAllBytes(), StandardCharsets.UTF_8), declared, authors);
+                }
+            }
 
             List<Licence> licences = new ArrayList<>();
             for (String d : declared) {
@@ -133,6 +140,23 @@ final class Licenses {
         }
     }
 
+    /** The license and authors a Forge or NeoForge mods.toml declares. */
+    static void toml(String text, List<String> declared, List<String> authors) {
+        for (String line : text.split("\\R")) {
+            String l = line.trim();
+            int eq = l.indexOf('=');
+            if (eq < 0) continue;
+            String key = l.substring(0, eq).trim();
+            String value = l.substring(eq + 1).trim();
+            if (value.length() >= 2 && (value.startsWith("\"") && value.endsWith("\"")
+                    || value.startsWith("'") && value.endsWith("'"))) {
+                value = value.substring(1, value.length() - 1);
+            }
+            if (key.equals("license")) declared.add(value);
+            else if (key.equals("authors")) for (String a : value.split(",")) if (!a.isBlank()) authors.add(a.trim());
+        }
+    }
+
     /** A LICENSE file: open licences say what they grant; a bare copyright line is all rights reserved. */
     private static Licence classifyFile(String text) {
         String t = text.toLowerCase(Locale.ROOT);
@@ -148,7 +172,7 @@ final class Licenses {
     static String markdown(Check c, String jar) {
         StringBuilder b = new StringBuilder("# Licence check: ").append(jar).append("\n\n");
         b.append("**").append(c.allowed() ? "Allowed" : "Not allowed").append("**: ").append(c.reason()).append("\n\n");
-        b.append("- Declared in fabric.mod.json: ").append(c.declared().isEmpty() ? "nothing" : "`" + c.declared() + "`").append('\n');
+        b.append("- Declared licence(s): ").append(c.declared().isEmpty() ? "nothing" : "`" + c.declared() + "`").append('\n');
         for (String f : c.files()) b.append("- Licence file ").append(f).append('\n');
         b.append("- Authors: ").append(c.authors().isEmpty() ? "none listed" : String.join(", ", c.authors())).append('\n');
         if (c.author() != null) b.append("- Author confirmation: you stated you are ").append(c.author()).append('\n');

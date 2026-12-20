@@ -107,6 +107,7 @@ public final class Main {
                 Path dir = out != null ? out : Path.of("out", a.modId());
                 Report.write(a, dir);
                 System.out.println(Report.summary(a));
+                for (String w : a.warnings()) System.out.println("  warning: " + w);
                 System.out.println("Report: " + dir.resolve("report.md"));
                 return 0;
             }

@@ -17,7 +17,16 @@ public class LicenseTest {
             String got = String.valueOf(kind.invoke(licence));
             if (!got.equals(c[1])) { bad++; System.out.println("  WRONG \"" + c[0] + "\" -> " + got + " (want " + c[1] + ")"); }
         }
-        System.out.println(bad == 0 ? "  ok: all " + cases.length + " licence names right" : "  FAIL: " + bad + " licence names wrong");
+        // Forge and NeoForge metadata count too: mods.toml's license and authors.
+        var toml = Class.forName("horizonport.Licenses").getDeclaredMethod("toml", String.class, java.util.List.class, java.util.List.class);
+        toml.setAccessible(true);
+        var declared = new java.util.ArrayList<String>();
+        var authors = new java.util.ArrayList<String>();
+        toml.invoke(null, "modLoader=\"javafml\"\nlicense=\"All Rights Reserved\"\n[[mods]]\nauthors=\"Espark, ThatMob\"\n", declared, authors);
+        if (!declared.equals(java.util.List.of("All Rights Reserved")) || !authors.equals(java.util.List.of("Espark", "ThatMob"))) {
+            bad++; System.out.println("  WRONG mods.toml -> " + declared + " " + authors);
+        }
+        System.out.println(bad == 0 ? "  ok: all " + cases.length + " licence names and mods.toml right" : "  FAIL: " + bad + " licence names wrong");
         if (bad > 0) System.exit(1);
     }
 }
