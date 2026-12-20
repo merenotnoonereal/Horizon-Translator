@@ -369,3 +369,71 @@ fn the_1_8_inventory_gets_the_modern_layout() {
     assert!(files.entries.contains_key("assets/minecraft/textures/mob_effect/speed.png"));
     assert_eq!(files.entries["assets/minecraft/textures/gui/sprites/container/slot/helmet.png"], b"helmet".to_vec());
 }
+
+#[test]
+fn a_wrapped_pack_keeps_files_outside_its_folder() {
+    let dir = std::env::temp_dir().join(format!("horizon-resourcepackport-unwrap-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let zip_path = dir.join("wrapped.zip");
+    {
+        let mut w = zip::ZipWriter::new(std::fs::File::create(&zip_path).unwrap());
+        let opts = zip::write::SimpleFileOptions::default();
+        for (name, data) in [
+            ("MyPack/pack.mcmeta", &b"{\"pack\":{\"pack_format\":15}}"[..]),
+            ("MyPack/assets/demo/a.txt", &b"a"[..]),
+            ("pack.png", &b"icon"[..]),
+            ("README.md", &b"readme"[..]),
+        ] {
+            w.start_file(name, opts).unwrap();
+            std::io::Write::write_all(&mut w, data).unwrap();
+        }
+        w.finish().unwrap();
+    }
+    let files = Files::read(&zip_path).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(files.entries.contains_key("pack.mcmeta"));
+    assert!(files.entries.contains_key("assets/demo/a.txt"));
+    assert_eq!(files.entries.get("pack.png").map(Vec::as_slice), Some(&b"icon"[..]));
+    assert!(files.entries.contains_key("README.md"));
+}
+
+#[test]
+fn a_texture_animation_mcmeta_follows_its_texture_only() {
+    let mut files = files_with(&[
+        ("assets/minecraft/textures/block/zzz.png", b"modern".to_vec()),
+        ("assets/minecraft/textures/blocks/zzz.png", b"legacy".to_vec()),
+        ("assets/minecraft/textures/blocks/zzz.png.mcmeta", b"{\"animation\":{\"frametime\":2}}".to_vec()),
+    ]);
+    remap::remap_pack(&mut files);
+    assert!(files.entries.contains_key("assets/minecraft/textures/blocks/zzz.png"), "the legacy texture stays when the modern name is taken");
+    assert!(files.entries.contains_key("assets/minecraft/textures/blocks/zzz.png.mcmeta"), "its animation stays beside it");
+    assert!(!files.entries.contains_key("assets/minecraft/textures/block/zzz.png.mcmeta"), "the modern texture does not inherit the legacy animation");
+
+    let mut lone = files_with(&[("assets/minecraft/textures/blocks/zzz2.png.mcmeta", b"{}".to_vec())]);
+    remap::remap_pack(&mut lone);
+    assert!(lone.entries.contains_key("assets/minecraft/textures/block/zzz2.png.mcmeta"), "a lone mcmeta still overrides the game animation");
+}
+
+#[test]
+fn legacy_lang_does_not_overwrite_a_json_it_cannot_merge_with() {
+    let mut files = files_with(&[
+        ("assets/demo/lang/en_us.json", b"{not json".to_vec()),
+        ("assets/demo/lang/en_US.lang", b"greeting=hello".to_vec()),
+    ]);
+    horizon_resourcepackport::lang::convert_legacy_lang(&mut files);
+    assert_eq!(files.entries["assets/demo/lang/en_us.json"], b"{not json".to_vec());
+    assert!(files.entries.contains_key("assets/demo/lang/en_US.lang"));
+}
+
+#[test]
+fn legacy_lang_merges_into_commented_json() {
+    let mut files = files_with(&[
+        ("assets/demo/lang/en_us.json", b"{\n  // keep me\n  \"kept\": \"json\",\n  \"both\": \"json wins\"\n}".to_vec()),
+        ("assets/demo/lang/en_US.lang", b"both=lang loses\nadded=from lang\n".to_vec()),
+    ]);
+    horizon_resourcepackport::lang::convert_legacy_lang(&mut files);
+    let out: serde_json::Value = serde_json::from_slice(&files.entries["assets/demo/lang/en_us.json"]).unwrap();
+    assert_eq!(out["kept"], "json");
+    assert_eq!(out["both"], "json wins");
+    assert_eq!(out["added"], "from lang");
+}

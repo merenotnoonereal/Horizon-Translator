@@ -20,11 +20,11 @@ Following Horizon's policy of **"keep everything, never drop unknown files, fix 
    - Strips UTF-8 BOM, decodes raw Latin-1 / Windows-1252 section signs (`0xA7` `§`), and repairs lenient JSON (comments, trailing commas, unescaped control chars). Synthesizes valid metadata if missing.
    - Preserves original `description`, `language`, and `filter` sections.
    - Sets Horizon format compatibility:
-     - `"pack_format": orig.clamp(1, 64)`
-     - `"supported_formats": { "min_inclusive": orig.clamp(1, 64), "max_inclusive": 999 }`
-     - `"min_format": [orig.clamp(1, 64), 0]`
+     - `"pack_format": orig.clamp(15, 64)`
+     - `"supported_formats": { "min_inclusive": orig.clamp(15, 64), "max_inclusive": 999 }`
+     - `"min_format": [orig.clamp(15, 64), 0]`
      - `"max_format": [999, 0]`
-     so Horizon `(97, 1)` marks the pack `Compat::Compatible` without a confirmation prompt.
+     so Horizon `(97, 1)` marks the pack `Compat::Compatible` without a confirmation prompt. The floor is 15 because the game rejects multi-version metadata whose main format is below 15 ("Multi-version packs cannot support minimum version of less than 15").
    - **Overlays (`overlays.entries`):** Finds **only the newest overlay** whose declared format covers the pack's highest targeted version, and extends **only that overlay's** upper bound (`max_format` / `formats`) to `999`. Older overlays remain untouched.
 
 3. **Data-Driven 1.8–1.21+ Path & Texture Remapping (`src/remap.rs` + `src/mappings.txt`)**:

@@ -45,6 +45,14 @@ pub struct RemapStats {
     pub notes: Vec<String>,
 }
 
+/// Whether a `.png.mcmeta` may follow its texture to the new name.
+/// It follows a texture that was itself moved or renamed. A lone `.png.mcmeta` (no texture
+/// beside it) still overrides the game's animation, but it must never attach to a texture
+/// the pack already has under the new name.
+fn mcmeta_may_follow(path: &str, base_exists: bool, base_moved: bool, target_exists: bool) -> bool {
+    !path.ends_with(".png.mcmeta") || base_moved || (!base_exists && !target_exists)
+}
+
 pub fn remap_pack(files: &mut Files) -> RemapStats {
     let mut notes = Vec::new();
     let mut dir_moves = 0;
@@ -57,21 +65,34 @@ pub fn remap_pack(files: &mut Files) -> RemapStats {
 
     // 1. Move textures/blocks -> textures/block and textures/items -> textures/item
     let existing_keys: std::collections::HashSet<String> = old_entries.keys().cloned().collect();
+    let mut moved_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
     for (path, data) in old_entries {
         let mut new_path = path.clone();
         let mut moved = false;
+        let base = path.trim_end_matches(".mcmeta");
+        let (base_exists, base_moved) = (existing_keys.contains(base), moved_paths.contains(base));
 
         if let Some(rest) = path.strip_prefix("assets/") {
             if let Some((ns, sub)) = rest.split_once('/') {
                 if let Some(suffix) = sub.strip_prefix("textures/blocks/") {
                     let candidate = format!("assets/{ns}/textures/block/{suffix}");
-                    if !existing_keys.contains(&candidate) && !new_entries.contains_key(&candidate) {
+                    let target_base = candidate.trim_end_matches(".mcmeta");
+                    let target_exists = existing_keys.contains(target_base) || new_entries.contains_key(target_base);
+                    if !existing_keys.contains(&candidate)
+                        && !new_entries.contains_key(&candidate)
+                        && mcmeta_may_follow(&path, base_exists, base_moved, target_exists)
+                    {
                         new_path = candidate;
                         moved = true;
                     }
                 } else if let Some(suffix) = sub.strip_prefix("textures/items/") {
                     let candidate = format!("assets/{ns}/textures/item/{suffix}");
-                    if !existing_keys.contains(&candidate) && !new_entries.contains_key(&candidate) {
+                    let target_base = candidate.trim_end_matches(".mcmeta");
+                    let target_exists = existing_keys.contains(target_base) || new_entries.contains_key(target_base);
+                    if !existing_keys.contains(&candidate)
+                        && !new_entries.contains_key(&candidate)
+                        && mcmeta_may_follow(&path, base_exists, base_moved, target_exists)
+                    {
                         new_path = candidate;
                         moved = true;
                     }
@@ -81,16 +102,20 @@ pub fn remap_pack(files: &mut Files) -> RemapStats {
 
         if moved {
             dir_moves += 1;
+            moved_paths.insert(path);
         }
         new_entries.insert(new_path, data);
     }
 
     // 2. Rename textures using mappings table (only when the target path doesn't already exist)
     let after_move_keys: std::collections::HashSet<String> = new_entries.keys().cloned().collect();
+    let mut renamed_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut intermediate_entries = BTreeMap::new();
     for (path, data) in new_entries {
         let mut renamed_path = path.clone();
         let mut did_rename = false;
+        let base = path.trim_end_matches(".mcmeta");
+        let (base_exists, base_moved) = (after_move_keys.contains(base), renamed_paths.contains(base));
 
         if let Some(rest) = path.strip_prefix("assets/") {
             if let Some((ns, sub)) = rest.split_once('/') {
@@ -108,9 +133,12 @@ pub fn remap_pack(files: &mut Files) -> RemapStats {
                         if let Some(target_stem) = lookup_mapped_stem(&MAPPINGS.block, stem) {
                             let ext = if is_mcmeta { ".png.mcmeta" } else { ".png" };
                             let candidate = format!("assets/{ns}/textures/block/{target_stem}{ext}");
+                            let target_base = candidate.trim_end_matches(".mcmeta");
+                            let target_exists = after_move_keys.contains(target_base) || intermediate_entries.contains_key(target_base);
                             if candidate != path
                                 && !after_move_keys.contains(&candidate)
                                 && !intermediate_entries.contains_key(&candidate)
+                                && mcmeta_may_follow(&path, base_exists, base_moved, target_exists)
                             {
                                 renamed_path = candidate;
                                 did_rename = true;
@@ -131,9 +159,12 @@ pub fn remap_pack(files: &mut Files) -> RemapStats {
                         if let Some(target_stem) = lookup_mapped_stem(&MAPPINGS.item, stem) {
                             let ext = if is_mcmeta { ".png.mcmeta" } else { ".png" };
                             let candidate = format!("assets/{ns}/textures/item/{target_stem}{ext}");
+                            let target_base = candidate.trim_end_matches(".mcmeta");
+                            let target_exists = after_move_keys.contains(target_base) || intermediate_entries.contains_key(target_base);
                             if candidate != path
                                 && !after_move_keys.contains(&candidate)
                                 && !intermediate_entries.contains_key(&candidate)
+                                && mcmeta_may_follow(&path, base_exists, base_moved, target_exists)
                             {
                                 renamed_path = candidate;
                                 did_rename = true;
@@ -146,6 +177,7 @@ pub fn remap_pack(files: &mut Files) -> RemapStats {
 
         if did_rename {
             textures_renamed += 1;
+            renamed_paths.insert(path);
         }
         intermediate_entries.insert(renamed_path, data);
     }

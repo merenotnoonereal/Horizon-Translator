@@ -93,10 +93,22 @@ impl Files {
             return;
         };
 
-        self.entries = std::mem::take(&mut self.entries)
-            .into_iter()
-            .filter_map(|(k, v)| k.strip_prefix(&prefix).map(|s| (s.to_owned(), v)))
-            .collect();
+        let mut unwrapped = BTreeMap::new();
+        let mut outside = Vec::new();
+        for (k, v) in std::mem::take(&mut self.entries) {
+            match k.strip_prefix(&prefix) {
+                Some(rest) => {
+                    unwrapped.insert(rest.to_owned(), v);
+                }
+                None => outside.push((k, v)),
+            }
+        }
+        // Keep files outside the wrapped folder (a README, screenshots, a stray icon):
+        // a path is only dropped when the pack itself has a file at the same place.
+        for (k, v) in outside {
+            unwrapped.entry(k).or_insert(v);
+        }
+        self.entries = unwrapped;
         self.layout_notes.push(format!(
             "The pack was wrapped inside `{prefix}`; unwrapped so `pack.mcmeta` and `assets/` are at the root."
         ));

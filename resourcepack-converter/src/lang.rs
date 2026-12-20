@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use crate::files::Files;
-use crate::mcmeta::decode_bytes_to_utf8;
+use crate::mcmeta::{decode_bytes_to_utf8, parse_lenient_json};
 
 pub struct LangStats {
     pub converted: usize,
@@ -23,26 +23,35 @@ pub fn convert_legacy_lang(files: &mut Files) -> LangStats {
                         let lower_code = code.to_ascii_lowercase();
                         let target_json_path = format!("assets/{ns}/lang/{lower_code}.json");
 
-                        let mut entries = parse_lang_file(bytes);
-
-                        // If the target json already exists, merge with it (existing json keys win)
+                        // If the target json already exists, merge into it (existing json keys win,
+                        // and non-string values are kept). One that cannot be parsed is left untouched:
+                        // overwriting it would drop its translations, and the .lang file stays anyway.
+                        let mut merged = serde_json::Map::new();
+                        let mut mergeable = true;
                         if let Some(existing_bytes) = files.entries.get(&target_json_path) {
-                            if let Ok(Value::Object(map)) = serde_json::from_slice::<serde_json::Value>(existing_bytes) {
-                                for (k, v) in map {
-                                    if let Some(s) = v.as_str() {
-                                        entries.insert(k, s.to_string());
-                                    }
+                            let (existing_text, _) = decode_bytes_to_utf8(existing_bytes);
+                            match parse_lenient_json(&existing_text) {
+                                Ok(Value::Object(map)) => merged = map,
+                                _ => {
+                                    mergeable = false;
+                                    notes.push(format!(
+                                        "Kept `{target_json_path}` as-is (not a JSON object); `{path}` was not merged into it."
+                                    ));
                                 }
                             }
                         }
 
-                        if !entries.is_empty() {
-                            if let Ok(json_text) = serde_json::to_string_pretty(&entries) {
+                        if mergeable {
+                            for (k, v) in parse_lang_file(bytes) {
+                                merged.entry(k).or_insert(Value::String(v));
+                            }
+                            if !merged.is_empty() {
+                                let entry_count = merged.len();
+                                let json_text = serde_json::to_string_pretty(&Value::Object(merged)).unwrap();
                                 json_additions.push((target_json_path.clone(), json_text.into_bytes()));
                                 converted += 1;
                                 notes.push(format!(
-                                    "Converted `{path}` -> `{lower_code}.json` ({} entries).",
-                                    entries.len()
+                                    "Converted `{path}` -> `{lower_code}.json` ({entry_count} entries)."
                                 ));
                             }
                         }
