@@ -8443,10 +8443,97 @@ final class RustTranslator {
     }
 
     private static String paren(String code) {
-        if (code.matches("[\\w.:]+(\\(\\))?") || code.matches("\"([^\"\\\\]|\\\\.)*\"") || code.matches("'([^'\\\\]|\\\\.)+'")) return code;
+        if (simpleRef(code) || stringLiteral(code) || charLiteral(code)) return code;
         if (code.startsWith("(") && balancedWrap(code)) return code;
-        if (code.matches("[\\w:]+(\\.[\\w]+|\\[[^\\[\\]]*\\])*") || code.matches("[\\w:]+\\([^()]*\\)")) return code;
+        if (fieldRef(code) || callRef(code)) return code;
         return "(" + code + ")";
+    }
+
+    // The checks below are written out rather than left as regexes: java.util.regex
+    // recurses once per repetition, so a long string literal or name overflows the
+    // stack (issue #18). Each accepts exactly what the pattern it replaced did.
+    private static boolean wordChar(char c) {
+        return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_';
+    }
+
+    private static boolean lineTerminator(char c) {
+        return c == '\n' || c == '\r' || c == '\u0085' || c == '\u2028' || c == '\u2029';
+    }
+
+    /** [\w.:]+(\(\))? */
+    private static boolean simpleRef(String s) {
+        int n = s.length();
+        if (n >= 2 && s.endsWith("()")) n -= 2;
+        if (n == 0) return false;
+        for (int i = 0; i < n; i++) {
+            char c = s.charAt(i);
+            if (!(wordChar(c) || c == '.' || c == ':')) return false;
+        }
+        return true;
+    }
+
+    /** "([^"\\]|\\.)*" */
+    private static boolean stringLiteral(String s) {
+        return quoted(s, '"', 0);
+    }
+
+    /** '([^'\\]|\\.)+' */
+    private static boolean charLiteral(String s) {
+        return quoted(s, '\'', 1);
+    }
+
+    // A quoted literal's body: no bare quote, and a backslash escapes one character
+    // that is not a line terminator, exactly as "\\." matched.
+    private static boolean quoted(String s, char quote, int least) {
+        int n = s.length();
+        if (n < least + 2 || s.charAt(0) != quote || s.charAt(n - 1) != quote) return false;
+        int count = 0;
+        for (int i = 1; i < n - 1; i++) {
+            char c = s.charAt(i);
+            if (c == quote) return false;
+            if (c == '\\') {
+                if (i + 1 >= n - 1 || lineTerminator(s.charAt(i + 1))) return false;
+                i++;
+            }
+            count++;
+        }
+        return count >= least;
+    }
+
+    /** [\w:]+(\.[\w]+|\[[^\[\]]*\])* */
+    private static boolean fieldRef(String s) {
+        int n = s.length();
+        int i = 0;
+        while (i < n && (wordChar(s.charAt(i)) || s.charAt(i) == ':')) i++;
+        if (i == 0) return false;
+        while (i < n) {
+            if (s.charAt(i) == '.') {
+                int j = i + 1;
+                while (j < n && wordChar(s.charAt(j))) j++;
+                if (j == i + 1) return false;
+                i = j;
+            } else if (s.charAt(i) == '[') {
+                int j = i + 1;
+                while (j < n && s.charAt(j) != '[' && s.charAt(j) != ']') j++;
+                if (j >= n || s.charAt(j) != ']') return false;
+                i = j + 1;
+            } else {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** [\w:]+\([^()]*\) */
+    private static boolean callRef(String s) {
+        int n = s.length();
+        int i = 0;
+        while (i < n && (wordChar(s.charAt(i)) || s.charAt(i) == ':')) i++;
+        if (i == 0 || i >= n || s.charAt(i) != '(' || s.charAt(n - 1) != ')') return false;
+        for (int j = i + 1; j < n - 1; j++) {
+            if (s.charAt(j) == '(' || s.charAt(j) == ')') return false;
+        }
+        return true;
     }
 
     private static boolean balancedWrap(String s) {

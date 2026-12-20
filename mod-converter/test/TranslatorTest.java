@@ -405,6 +405,13 @@ public class TranslatorTest {
         has(r, "pub fn j_cmd_run(", "the layer's command engine is shipped");
         has(r, "with_style(", "sendError is red");
 
+        // A long string constant used to overflow java.util.regex in paren() (issue #18).
+        String longText = "package p; public final class LongText {\n"
+                + "  static final String NOTE = \"" + "x".repeat(6000) + "\";\n"
+                + "}\n";
+        String longRust = run(m, longText);
+        has(longRust, "pub const NOTE: &str = \"", "a 6 KB string constant translates");
+
         System.out.println(bad == 0 ? "  ok: all " + total + " translation checks right" : "  FAIL: " + bad + " of " + total + " translation checks wrong");
         if (bad > 0) System.exit(1);
     }
