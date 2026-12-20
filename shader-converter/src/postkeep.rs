@@ -25,6 +25,11 @@ use crate::glsl::{after_version, comment_ranges, find_word, in_comment};
 
 const MARK: &str = "// horizon-shaderport post-keep";
 
+/// The partial pass's NDC: the position the full-screen wrapper wrote, passed from the vertex
+/// stage. It cannot be re-derived from gl_FragCoord and a buffer's textureSize: buffer-size
+/// runs after this rule and may scale that buffer.
+const PARTIAL_NDC: &str = "    vec2 hz_ndc = hz_keep_c;\n";
+
 /// Old names of colortex0-7 (`gaux1` is colortex4).
 const ALIASES: [&str; 8] = ["gcolor", "gdepth", "gnormal", "composite", "gaux1", "gaux2", "gaux3", "gaux4"];
 
@@ -174,6 +179,7 @@ const VERTEX: &str = "
 flat out vec2 hz_keep_p0;
 flat out vec2 hz_keep_e1;
 flat out vec2 hz_keep_e2;
+flat out vec2 hz_keep_c;
 vec2 hz_keep_ndc(vec2 v) {
     gl_Vertex = vec4(v, 0.0, 1.0);
     gl_MultiTexCoord0 = gl_Vertex;
@@ -192,6 +198,7 @@ void main() {
     gl_MultiTexCoord0 = gl_Vertex;
     hz_keep_vmain();
     gl_Position = vec4(c, gl_Position.z / gl_Position.w, 1.0);
+    hz_keep_c = c;
     hz_keep_p0 = p0;
     hz_keep_e1 = e1;
     hz_keep_e2 = e2;
@@ -272,15 +279,15 @@ fn plan(
             ));
         }
     }
-    let size_of = size_of.ok_or("writes no buffer")?;
+    size_of.ok_or("writes no buffer")?;
     let mut tail = format!("\n#undef main\n{MARK}\n{decls}");
     if partial {
-        tail.push_str("flat in vec2 hz_keep_p0;\nflat in vec2 hz_keep_e1;\nflat in vec2 hz_keep_e2;\n");
+        tail.push_str("flat in vec2 hz_keep_p0;\nflat in vec2 hz_keep_e1;\nflat in vec2 hz_keep_e2;\nflat in vec2 hz_keep_c;\n");
     }
     tail.push_str("void main() {\n    ivec2 hz_px = ivec2(gl_FragCoord.xy);\n");
     if partial {
         tail.push_str(&format!(
-            "    vec2 hz_ndc = gl_FragCoord.xy / vec2(textureSize({size_of}, 0)) * 2.0 - 1.0;\n    \
+            "{PARTIAL_NDC}    \
              vec2 hz_v = inverse(mat2(hz_keep_e1, hz_keep_e2)) * (hz_ndc - hz_keep_p0);\n    \
              if (any(lessThan(hz_v, vec2(0.0))) || any(greaterThan(hz_v, vec2(1.0)))) {{\n{copy}        return;\n    }}\n"
         ));
@@ -400,4 +407,20 @@ pub fn fix(files: &mut Files, log: &mut Vec<Change>) {
                   (Horizon clears each pass's target)"
             .into(),
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_partial_wrapper_takes_ndc_from_the_vertex_stage() {
+        // The pass covers the whole screen, so the pack quad's NDC is exactly the position the
+        // wrapper wrote. Re-deriving it from gl_FragCoord and a buffer size breaks once
+        // buffer-size scales that buffer (it runs after this rule).
+        assert_eq!(PARTIAL_NDC, "    vec2 hz_ndc = hz_keep_c;\n");
+        assert!(!PARTIAL_NDC.contains("textureSize"));
+        assert!(VERTEX.contains("flat out vec2 hz_keep_c;"));
+        assert!(VERTEX.contains("hz_keep_c = c;"));
+    }
 }
