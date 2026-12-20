@@ -47,7 +47,7 @@ impl Files {
         };
         files.unwrap_folder();
         if !files.entries.keys().any(|k| k.starts_with("shaders/")) {
-            return Err(format!("{}: no shaders/ folder: not an Iris/OptiFine pack", files.name));
+            return Err(format!("{}: no shaders/ folder: {}", files.name, no_pack_reason(&files.entries)));
         }
         Ok(files)
     }
@@ -138,4 +138,31 @@ fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) -> std::io
         }
     }
     Ok(())
+}
+
+/// Why an archive with no shaders/ folder is not a shader pack.
+fn no_pack_reason(entries: &BTreeMap<String, Vec<u8>>) -> &'static str {
+    if entries.contains_key("pack.mcmeta") || entries.keys().any(|k| k.starts_with("assets/")) {
+        "this is a resource pack, not a shader pack: convert it as a resource pack instead"
+    } else {
+        "not an Iris/OptiFine pack"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_resource_pack_is_named_as_one() {
+        let mut entries = BTreeMap::new();
+        entries.insert("pack.mcmeta".to_owned(), Vec::new());
+        assert!(no_pack_reason(&entries).starts_with("this is a resource pack"));
+        entries.clear();
+        entries.insert("assets/minecraft/textures/x.png".to_owned(), Vec::new());
+        assert!(no_pack_reason(&entries).starts_with("this is a resource pack"));
+        entries.clear();
+        entries.insert("readme.txt".to_owned(), Vec::new());
+        assert_eq!(no_pack_reason(&entries), "not an Iris/OptiFine pack");
+    }
 }
