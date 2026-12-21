@@ -9,12 +9,14 @@ A Horizon native mod made with Horizon Translator's mod kit.
 A remake of the AppleSkin mod's features, written for Horizon (not the original mod's code):
 
 - **Food values in tooltips:** a food's tooltip shows the hunger it restores (shanks) and the
-  saturation it gives (gold-outlined shanks).
+  saturation it gives (gold-outlined shanks). Hold SHIFT to show them; they show without it too unless you
+  turn that off.
 - **Saturation on the hunger bar:** gold outlines round the shanks show your saturation, the hidden buffer that drains
   before hunger does.
 - **Exhaustion under the hunger bar:** a pale bar fills from the right as you run, jump and fight; when it is full a
   point of saturation (or hunger) goes.
-- **What the held food restores:** holding food, the shanks and saturation it would add flash on the bar.
+- **What the held food restores:** holding food, the shanks, saturation and hearts it would add flash on the
+  hunger and health bars.
 - `/food` says your exact hunger, saturation and exhaustion in chat.
 - `/appleskin` lists the commands. Each part can be turned off in Options > Mods > AppleSkin for Horizon.
 
